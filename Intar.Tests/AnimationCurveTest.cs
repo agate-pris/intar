@@ -1,6 +1,7 @@
 using Intar.Rand;
 using NUnit.Framework;
 using System;
+using System.Numerics;
 
 namespace Intar.Tests {
     public partial class AnimationCurveTest {
@@ -932,6 +933,134 @@ namespace Intar.Tests {
                         );
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// 区間内の評価値が I17F15 の範囲に収まる曲線のうち, ホーナー法の中間値と
+        /// t の積が最大となる曲線について, 計算の過程で現れる値の最大値・最小値を求め,
+        /// 64 ビットに 1 ビットの余裕を残して収まることをテスト.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 値の範囲 [-2^31, 2^31 - 1] の幅の半分を H とすると, 積が最大となるのは
+        /// 区間の両端と t = 1/4, 3/4 で範囲の両端の値を交互に取る曲線
+        /// y(t) = y0 + 2 * H * (16 * t^3 - 24 * t^2 + 9 * t) (シフトしたチェビシェフ多項式)
+        /// とその符号を反転した曲線である.
+        /// </para>
+        /// <para>
+        /// 中間値は <see cref="AnimationCurveEvaluator.HornerStep"/> を実際に呼び出して求める.
+        /// テストはオーバーフローを検査する設定でビルドされるため, 途中で溢れた場合は例外となる.
+        /// 積そのものは 64 ビットを超えうる値として <see cref="BigInteger"/> で求める.
+        /// </para>
+        /// </remarks>
+        [TestCase(1)]
+        [TestCase(-1)]
+        public static void TestEvaluateCubicIntermediateRange(int sign) {
+            const long span = (1L << 32) - 1; // 2 * H
+            var d = sign * 16 * span;
+            var e = sign * -24 * span;
+            var f = sign * 9 * span;
+            var y0 = sign > 0 ? (long)int.MinValue : int.MaxValue;
+            const long one = AnimationCurveEvaluator.TimeOne;
+
+            // t は区間の終端を含まないため [0, one - 1].
+            // 全ての t を調べると時間がかかるため, 一定の間隔と積が最大となる点の近傍を調べる.
+            var ts = new System.Collections.Generic.List<long> {
+                one / 4 - 1, one / 4, one / 4 + 1,
+                one * 3 / 4 - 1, one * 3 / 4, one * 3 / 4 + 1,
+                one - 1,
+            };
+            for (var t = 0L; t < one; t += 1 << 10) {
+                ts.Add(t);
+            }
+
+            var min = new BigInteger[3];
+            var max = new BigInteger[3];
+            for (var i = 0; i < 3; i++) {
+                min[i] = BigInteger.Zero;
+                max[i] = BigInteger.Zero;
+            }
+            void Record(int i, long acc, long t) {
+                var product = (BigInteger)acc * t;
+                min[i] = BigInteger.Min(min[i], product);
+                max[i] = BigInteger.Max(max[i], product);
+            }
+            foreach (var t in ts) {
+                Record(0, d, t);
+                var bits = AnimationCurveEvaluator.HornerStep(d, t, e);
+                Record(1, bits, t);
+                bits = AnimationCurveEvaluator.HornerStep(bits, t, f);
+                Record(2, bits, t);
+                bits = AnimationCurveEvaluator.HornerStep(bits, t, y0);
+
+                // 評価値は I17F15 の範囲に収まる.
+                Assert.That(bits, Is.InRange((long)int.MinValue, int.MaxValue), $"t:{t}");
+            }
+
+            // 64 ビットに 1 ビットの余裕を残して収まる.
+            var limit = (BigInteger)(long.MaxValue / 2);
+            for (var i = 0; i < 3; i++) {
+                Console.WriteLine($"step:{i} min:{min[i]} max:{max[i]} limit:{limit}");
+                Assert.IsTrue(-limit <= min[i] && max[i] <= limit, $"step:{i} min:{min[i]} max:{max[i]}");
+            }
+
+            // 区間内の位置の正規化 (時間の差 << TimeFractionalBits) も 64 ビットに収まる.
+            var normalize = ((BigInteger)uint.MaxValue) << AnimationCurveEvaluator.TimeFractionalBits;
+            Console.WriteLine($"normalize:{normalize}");
+            Assert.IsTrue(normalize <= limit);
+        }
+
+        /// <summary>
+        /// 区間内の評価値が I17F15 の範囲いっぱいに振れる曲線を評価しても
+        /// オーバーフローしないことをテスト.
+        /// </summary>
+        /// <remarks>
+        /// 区間の両端で -A, +A を取り, t = 1/4, 3/4 で +A, -A を取る曲線
+        /// (シフトしたチェビシェフ多項式) を使う. 接線の丸めで範囲を超えないよう,
+        /// A は I17F15 の最大値より 1 だけ小さくする.
+        /// </remarks>
+        [TestCase(false)]
+        [TestCase(true)]
+        public static void TestEvaluateFullRangeCurveI17F15(bool weighted) {
+            const int a = 65534;
+
+            // エルミート補間では両端の接線を 18 * A / 区間の長さ とする.
+            // 重み付きの補間では重みを 1 とし, 制御点が端点から 6 * A 離れるよう
+            // 接線を 6 * A / 区間の長さ とする. いずれも接線が I17F15 の範囲に収まるよう
+            // 区間の長さを選ぶ.
+            var duration = weighted ? 8 : 20;
+            var tangentBits = (weighted ? 6L : 18L) * a * I17F15.OneRepr / duration;
+
+            AnimationCurveI17F15 MakeCurve(int sign) {
+                var value = (I17F15)(sign * a);
+                var tangent = I17F15.FromBits((int)(sign * tangentBits));
+                var curve = new AnimationCurveI17F15();
+                foreach (var (time, v) in new[] { (I17F15.Zero, -value), ((I17F15)duration, value) }) {
+                    _ = curve.AddKey(new KeyframeI17F15(time, v, tangent, tangent) {
+                        WeightedMode = weighted ? WeightedMode.Both : WeightedMode.None,
+                        InWeight = I17F15.One,
+                        OutWeight = I17F15.One,
+                    });
+                }
+                return curve;
+            }
+
+            for (var sign = -1; sign <= 1; sign += 2) {
+                var curve = MakeCurve(sign);
+                var lo = I17F15.MaxValue;
+                var hi = I17F15.MinValue;
+                const int steps = 1 << 14;
+                for (var i = 0; i < steps; i++) {
+                    var time = I17F15.FromBits((int)((long)duration * I17F15.OneRepr * i / steps));
+                    var value = curve.Evaluate(time);
+                    lo = lo.Min(value);
+                    hi = hi.Max(value);
+                }
+
+                // 範囲いっぱいに振れていることを確認する.
+                Assert.That((double)lo, Is.EqualTo(-a).Within(1), $"sign:{sign}");
+                Assert.That((double)hi, Is.EqualTo(a).Within(1), $"sign:{sign}");
             }
         }
     }

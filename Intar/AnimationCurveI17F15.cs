@@ -103,7 +103,56 @@ namespace Intar {
 #endif
     public struct AnimationCurveEvaluator {
         static long Mul(long a, long b) => a * b / I17F15.OneRepr;
-        static long Div(long a, long b) => a * I17F15.OneRepr / b;
+
+        /// <summary>
+        /// 区間内の位置 t の小数部のビット数.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// 補間する多項式 y(t) = ((d * t + e) * t + f) * t + y0 を
+        /// ホーナー法で評価するとき, 中間値と t の積が 64 ビットに
+        /// 収まる最大の精度から 1 ビットの余裕を取った値.
+        /// </para>
+        /// <para>
+        /// 区間内の評価値が I17F15 の範囲 [-2^31, 2^31 - 1] (bits) に収まる場合,
+        /// 3 次の多項式の係数はチェビシェフ多項式により以下のように抑えられる.
+        /// ただし H = (2^32 - 1) / 2 は値の範囲の幅の半分.
+        /// </para>
+        /// <code>
+        /// |d|                       &lt;= 32 * H = 16 * (2^32 - 1) &lt; 2^36
+        /// |d * t + e| * t           &lt;= 18 * H
+        /// |(d * t + e) * t + f| * t &lt;=  2 * H
+        /// </code>
+        /// <para>
+        /// t は区間の終端を含まず t &lt; 2^TimeFractionalBits であるため,
+        /// 最大の積は 2^36 * 2^26 = 2^62 未満となり, 64 ビットに 1 ビットの余裕を残して収まる.
+        /// Q27 でも収まるが余裕がなく, Q28 以上では評価値が範囲内でも溢れる曲線が存在する.
+        /// </para>
+        /// <para>
+        /// 接線と区間の長さの積 (Q15) も, 1 次の係数 f が |f| &lt;= 18 * H に抑えられるため
+        /// 2^51 程度に収まる.
+        /// </para>
+        /// <para>
+        /// 区間内の評価値が I17F15 の範囲を超える曲線は, 評価値自体を表せないため対象外とする.
+        /// </para>
+        /// </remarks>
+        internal const int TimeFractionalBits = 26;
+        internal const long TimeOne = 1L << TimeFractionalBits;
+
+        /// <summary>
+        /// ホーナー法の 1 段. <c>acc * t / TimeOne + add</c> を計算する.
+        /// </summary>
+        internal static long HornerStep(long acc, long t, long add) => (acc * t / TimeOne) + add;
+
+        /// <summary>
+        /// y(t) = ((d * t + e) * t + f) * t + y0 を評価する. t は Q26.
+        /// </summary>
+        static I17F15 EvaluateCubic(long t, long d, long e, long f, long y0) {
+            var bits = HornerStep(d, t, e);
+            bits = HornerStep(bits, t, f);
+            bits = HornerStep(bits, t, y0);
+            return I17F15.FromBits((int)bits);
+        }
 
         internal static I17F15 HermiteInterpolate(I17F15 time,
             KeyframeI17F15 left,
@@ -117,9 +166,12 @@ namespace Intar {
 
             var m0 = Mul(left.OutTangent.Bits, dx);
             var m1 = Mul(right.InTangent.Bits, dx);
-            var t = Div(time.WideBits - left.Time.Bits, dx);
 
-            // 極端な値が与えられた場合オーバーフローを引き起こすが許容する.
+            // 区間内の位置 (Q26). 時間の差は 2^32 未満であるため 64 ビットに収まる.
+            var t = ((time.WideBits - left.Time.Bits) << TimeFractionalBits) / dx;
+
+            // 区間内の評価値が I17F15 の範囲に収まる限りオーバーフローは起きない.
+            // (TimeFractionalBits を参照)
             return HermiteInterpolate(t, left.Value.Bits, m0, m1, right.Value.Bits);
         }
 
@@ -147,12 +199,7 @@ namespace Intar {
             var a = m0 + m1 - (2 * pd);
             var b = (3 * pd) - (2 * m0) - m1;
 
-            // 極端な値が与えられた場合オーバーフローを引き起こすが許容する.
-
-            var bits = Mul(t, a) + b;
-            bits = Mul(t, bits) + m0;
-            bits = Mul(t, bits) + p0;
-            return I17F15.FromBits((int)bits);
+            return EvaluateCubic(t, a, b, m0, p0);
         }
 
         /// <summary>
@@ -246,8 +293,6 @@ namespace Intar {
             //
             // y1 = y0 + outWeight * dx * outTangent
             // y2 = y3 - inWeight * dx * inTangent
-            //
-            // 極端な値が与えられた場合オーバーフローを引き起こすが許容する.
             var owdx = outWeight * dx / one;
             var iwdx = inWeight * dx / one;
             var y0 = (long)left.Value.Bits;
@@ -266,10 +311,11 @@ namespace Intar {
             var e = (3 * (y0 + y2)) - (6 * y1);
             var f = 3 * (y1 - y0);
 
-            var bits = (d * t / one) + e;
-            bits = (bits * t / one) + f;
-            bits = (bits * t / one) + y0;
-            return I17F15.FromBits((int)bits);
+            // y(t) の評価はエルミート補間と同じ精度 (Q26) で行う.
+            // Q30 のまま評価すると, 区間内の評価値が I17F15 の範囲に収まる場合でも
+            // ホーナー法の中間値と t の積が 64 ビットを超えることがある.
+            // (TimeFractionalBits を参照)
+            return EvaluateCubic(t >> (30 - TimeFractionalBits), d, e, f, y0);
         }
     }
 
